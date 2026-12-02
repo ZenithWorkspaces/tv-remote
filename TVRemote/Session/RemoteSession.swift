@@ -139,8 +139,9 @@ final class RemoteSession {
     private var reconnectAttempt = 0
     private var reconnectTask: Task<Void, Never>?
     private var suppressReconnect = false
-    private var wakeTask: Task<Void, Never>?
-    private var armScreenWake = false
+    private var launchTask: Task<Void, Never>?
+    private var quietLaunch = false
+    private var launchRetries = 0
     var lastPowerSummary = "none yet"
     var lastWakeSummary = "none yet"
 
@@ -189,10 +190,19 @@ final class RemoteSession {
             }
         }
         discovery.start()
-        if let device = activeDevice {
-            connect(device, resetAttempts: true)
-        } else {
+        guard let device = activeDevice else {
             statusText = "No TV selected"
+            return
+        }
+        quietLaunch = true
+        launchRetries = 0
+        linkState = .connecting
+        statusText = "Connecting to \(displayName(for: device))…"
+        launchTask?.cancel()
+        launchTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.connect(device, resetAttempts: true)
         }
     }
 
@@ -238,10 +248,14 @@ final class RemoteSession {
         if device.id == activeID && (linkState == .connected || linkState == .connecting || linkState == .pairing) {
             return
         }
+        quietLaunch = false
+        launchTask?.cancel()
         connect(device, resetAttempts: true)
     }
 
     func retry() {
+        quietLaunch = false
+        launchTask?.cancel()
         guard let device = activeDevice else {
             rescan()
             return
@@ -345,22 +359,28 @@ final class RemoteSession {
             return
         }
         Haptics.firmTap()
-        if device.brand == .lg {
-            powerLG(device)
-            return
-        }
         if linkState == .connected {
             suppressReconnect = true
             controller?.press(.powerOff)
             linkState = .idle
+            lastPowerSummary = "turning off"
             statusText = "Turning off \(displayName(for: device))"
             return
         }
         suppressReconnect = false
         if let mac = device.macAddress {
-            WakeSender.send(mac: mac, host: device.host)
+            let delivery = WakeSender.send(mac: mac, host: device.host)
+            lastWakeSummary = delivery.line
+            logDiagnostic("Wake \(delivery.line)")
         }
         controller?.press(.powerOn)
+        if device.brand == .lg && device.macAddress == nil {
+            linkState = .notFound
+            lastPowerSummary = "no MAC"
+            statusText = "Turn the LG on once and connect so Wake-on-LAN can remember its MAC address."
+            return
+        }
+        lastPowerSummary = "power on sent"
         statusText = "Power on sent to \(displayName(for: device))"
         let generation = connectGeneration
         Task { [weak self] in
@@ -381,61 +401,6 @@ final class RemoteSession {
         logDiagnostic("MAC entered on this phone: \(mac)")
         statusText = "Saved MAC \(mac)"
         return nil
-    }
-
-    private func powerLG(_ device: TVDevice) {
-        logDiagnostic("LG power button. link=\(linkState) mac=\(device.macAddress ?? "none") ip=\(device.host)")
-        if linkState == .connected {
-            statusText = "Checking the LG…"
-            controller?.togglePower(mac: device.macAddress, forceOn: false)
-            return
-        }
-        armScreenWake = true
-        wakeLG(device)
-    }
-
-    private func wakeLG(_ device: TVDevice) {
-        wakeTask?.cancel()
-        if let mac = device.macAddress {
-            let delivery = WakeSender.send(mac: mac, host: device.host)
-            lastWakeSummary = delivery.line
-            logDiagnostic("LG wake \(delivery.line)")
-            Task { [weak self] in
-                let network = await WakeLink.deliver(mac: mac, host: device.host)
-                self?.lastWakeSummary = "\(delivery.line). \(network)"
-                self?.logDiagnostic(network)
-            }
-            statusText = "Waking \(displayName(for: device))…"
-        } else {
-            lastWakeSummary = "no MAC saved"
-            logDiagnostic("LG wake has no MAC. The socket will still be tried. Enter the MAC under Advanced → Connection log.")
-            statusText = "No MAC saved. Trying the LG anyway. You can type the MAC under Advanced → Connection log."
-        }
-        suppressReconnect = false
-        linkState = .reconnecting
-        let generation = connectGeneration
-        wakeTask = Task { [weak self] in
-            for attempt in 0...6 {
-                if attempt > 0 {
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                }
-                guard let self, !Task.isCancelled, self.connectGeneration == generation else { return }
-                if self.linkState == .connected { return }
-                let secure = await TCPProbe.isOpen(host: device.host, port: UInt16(LGSSAP.securePort), timeout: 0.8)
-                let plain = secure ? false : await TCPProbe.isOpen(host: device.host, port: UInt16(LGSSAP.plainPort), timeout: 0.8)
-                self.logDiagnostic("LG wake poll \(attempt): \(secure || plain ? "socket open" : "still closed")")
-                if secure || plain {
-                    self.armScreenWake = true
-                    self.connect(device, resetAttempts: true)
-                    return
-                }
-            }
-            guard let self, self.connectGeneration == generation else { return }
-            self.linkState = .notFound
-            self.statusText = device.macAddress == nil
-                ? "The LG didn't answer. Connect once while it is on, or enter its MAC under Advanced → Connection log. Turn on Mobile TV On / Turn on via Wi-Fi."
-                : "The LG didn't wake up. Turn on Mobile TV On / Turn on via Wi-Fi in the TV settings, then try again."
-        }
     }
 
     func forgetActive() {
@@ -524,8 +489,6 @@ final class RemoteSession {
     }
 
     private func connect(_ device: TVDevice, resetAttempts: Bool) {
-        wakeTask?.cancel()
-        wakeTask = nil
         if resetAttempts {
             reconnectAttempt = 0
             reconnectTask?.cancel()
@@ -552,9 +515,6 @@ final class RemoteSession {
         let created = ControllerFactory.make(brand: device.brand)
         controller = created
         created.onEvent = { [weak self] event in
-            if case .lgPower(.turningOff) = event {
-                self?.suppressReconnect = true
-            }
             Task { @MainActor in
                 guard let self, self.connectGeneration == generation else { return }
                 self.handle(event)
@@ -572,6 +532,8 @@ final class RemoteSession {
             pairingError = nil
             linkState = .connected
             statusText = "Connected"
+            quietLaunch = false
+            launchRetries = 0
             if connectFromAdd {
                 connectFromAdd = false
                 addSetupError = nil
@@ -581,19 +543,12 @@ final class RemoteSession {
                 }
             }
             considerRenamePrompt()
-            if armScreenWake {
-                armScreenWake = false
-                statusText = "LG is reachable. Turning the screen on…"
-                controller?.togglePower(mac: activeDevice?.macAddress, forceOn: true)
-            }
         case let .notFound(message):
-            pairing = nil
-            linkState = .notFound
-            statusText = message
-            if connectFromAdd {
-                connectFromAdd = false
-                addSetupError = message
+            if quietLaunch, !connectFromAdd, let device = activeDevice {
+                continueQuietLaunch(device, message: message)
+                return
             }
+            showNotFound(message)
         case let .connectionLost(message):
             if connectFromAdd {
                 connectFromAdd = false
@@ -649,8 +604,6 @@ final class RemoteSession {
             }
         case .apps:
             break
-        case let .lgPower(notice):
-            handleLGPower(notice)
         case let .message(text):
             statusText = text
         case let .diagnostic(line):
@@ -658,33 +611,64 @@ final class RemoteSession {
         }
     }
 
-    private func handleLGPower(_ notice: LGPowerNotice) {
-        guard let device = activeDevice else { return }
-        switch notice {
-        case .turningOff:
-            suppressReconnect = true
-            linkState = .idle
-            statusText = "Turning off \(displayName(for: device))"
-        case let .turningOn(state):
-            lastPowerSummary = state
-            suppressReconnect = false
-            if linkState != .connected {
-                linkState = .connected
-            }
-            statusText = "Turning the LG on from \(state)…"
-        case let .confirmed(state):
-            lastPowerSummary = state
-            linkState = .connected
-            statusText = "The LG is on (\(state))."
-            logDiagnostic("LG power confirmed \(state)")
-        case let .stillOff(state):
-            lastPowerSummary = state
-            statusText = "The LG stayed off (\(state)). Turn on Mobile TV On / Turn on via Wi-Fi. The log under Advanced has the MAC and wake errors."
-            logDiagnostic("LG power still \(state)")
-        case let .wake(text):
-            lastWakeSummary = text
-            logDiagnostic(text)
+    private func showNotFound(_ message: String) {
+        quietLaunch = false
+        pairing = nil
+        linkState = .notFound
+        statusText = message
+        if connectFromAdd {
+            connectFromAdd = false
+            addSetupError = message
         }
+    }
+
+    /// The first open often fails before Wi-Fi permission or the path is ready. Retry quietly, then look the TV up again, before showing an error.
+    private func continueQuietLaunch(_ device: TVDevice, message: String) {
+        launchRetries += 1
+        logDiagnostic("Open attempt \(launchRetries) did not connect. \(message)")
+        if launchRetries <= 3 {
+            linkState = .connecting
+            statusText = "Connecting to \(displayName(for: device))…"
+            let delay = UInt64(launchRetries) * 2_000_000_000
+            launchTask?.cancel()
+            launchTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: delay)
+                guard let self, !Task.isCancelled, self.quietLaunch, self.linkState != .connected else { return }
+                self.connect(device, resetAttempts: true)
+            }
+            return
+        }
+        if launchRetries == 4 {
+            linkState = .connecting
+            statusText = "Looking for the TV again…"
+            logDiagnostic("Saved address \(device.host) did not answer. Scanning again.")
+            discovery.rescan()
+            launchTask?.cancel()
+            launchTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self, !Task.isCancelled, self.quietLaunch, self.linkState != .connected else { return }
+                if let found = self.discovered.first(where: { $0.brand == device.brand }) {
+                    let next = self.retarget(device, to: found)
+                    self.connect(next, resetAttempts: true)
+                    return
+                }
+                self.showNotFound(message)
+            }
+            return
+        }
+        showNotFound(message)
+    }
+
+    private func retarget(_ saved: TVDevice, to found: TVDevice) -> TVDevice {
+        guard found.host != saved.host else { return saved }
+        logDiagnostic("TV address changed from \(saved.host) to \(found.host)")
+        updateActive { device in
+            device.host = found.host
+            if device.macAddress == nil {
+                device.macAddress = found.macAddress
+            }
+        }
+        return activeDevice ?? saved
     }
 
     private func scheduleReconnect(fallback: String) {

@@ -51,10 +51,6 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
     private var attemptScheme = "wss"
     private var attemptPort = LGSSAP.securePort
     private var tried: Set<String> = []
-    private var pendingRequests: [String: OnceResume<[String: Any]?>] = [:]
-    private var powerGeneration = 0
-    private var powerMAC: String?
-    private var forceScreenOn = false
 
     func connect(device: TVDevice, secrets: SecretProviding) {
         host = device.host
@@ -89,25 +85,9 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
 
     func disconnect() {
         stopped = true
-        powerGeneration += 1
         timeoutTask?.cancel()
-        let waiters = pendingRequests
-        pendingRequests = [:]
-        for waiter in waiters.values {
-            waiter.resume(nil)
-        }
         finish(.failed)
         teardownSocket()
-    }
-
-    func togglePower(mac: String?, forceOn: Bool) {
-        powerMAC = mac
-        forceScreenOn = forceOn
-        powerGeneration += 1
-        let generation = powerGeneration
-        Task { [weak self] in
-            await self?.runPowerToggle(generation)
-        }
     }
 
     func press(_ key: RemoteKey) {
@@ -366,96 +346,6 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
         }
     }
 
-    private func runPowerToggle(_ generation: Int) async {
-        guard generation == powerGeneration, registered else {
-            emit(.diagnostic("LG power: socket is not registered, so the screen command was not sent"))
-            return
-        }
-        emit(.diagnostic("LG power: reading getPowerState. mac=\(powerMAC ?? "none") ip=\(host)"))
-        let stateResponse = await request(id: "lg-power-state", uri: LGSSAP.powerStateURI)
-        guard generation == powerGeneration else { return }
-        let payload = (stateResponse?["payload"] as? [String: Any]) ?? [:]
-        let reading = LGPowerReading.parse(payload: payload)
-        let readable = stateResponse != nil && !LGSSAP.requestFailed(stateResponse)
-        let summary = readable ? reading.summary : "no answer"
-        emit(.diagnostic("LG power state: \(summary)"))
-        if readable, reading.screenIsOn {
-            if forceScreenOn {
-                emit(.diagnostic("LG power: screen is already on"))
-                emit(.lgPower(.confirmed(reading.summary)))
-                return
-            }
-            emit(.lgPower(.turningOff))
-            sendRequest(uri: LGSSAP.turnOffURI, payload: LGPayload())
-            return
-        }
-        emit(.lgPower(.turningOn(summary)))
-        await wakeAndTurnScreenOn(generation, from: summary)
-    }
-
-    private func wakeAndTurnScreenOn(_ generation: Int, from state: String) async {
-        async let networkWake = WakeLink.deliver(mac: powerMAC, host: host)
-        if let mac = powerMAC, !mac.isEmpty {
-            let delivery = WakeSender.send(mac: mac, host: host)
-            emit(.lgPower(.wake(delivery.line)))
-        } else {
-            emit(.lgPower(.wake("no MAC saved; screen-on commands only")))
-        }
-        guard generation == powerGeneration else { return }
-        sendRequest(uri: LGSSAP.turnOnScreenURI, payload: LGPayload())
-        sendRequest(uri: LGSSAP.systemTurnOnURI, payload: LGPayload())
-        sendRequest(uri: LGSSAP.launchURI, payload: LGSSAP.launchPayload(appID: LGSSAP.homeAppID))
-        sendPointer("POWER")
-        emit(.diagnostic("LG sent turnOnScreen, system/turnOn, home launch, and POWER from \(state)"))
-        let network = await networkWake
-        guard generation == powerGeneration else { return }
-        emit(.lgPower(.wake(network)))
-        var latest = state
-        for attempt in 1...6 {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard generation == powerGeneration, registered else { return }
-            let poll = await request(id: "lg-power-state-\(attempt)", uri: LGSSAP.powerStateURI)
-            guard generation == powerGeneration else { return }
-            let payload = (poll?["payload"] as? [String: Any]) ?? [:]
-            let reading = LGPowerReading.parse(payload: payload)
-            latest = poll == nil ? "no answer" : reading.summary
-            emit(.diagnostic("LG power state after wake \(attempt): \(latest)"))
-            if poll != nil, !LGSSAP.requestFailed(poll), reading.screenIsOn {
-                emit(.lgPower(.confirmed(reading.summary)))
-                return
-            }
-        }
-        emit(.lgPower(.stillOff(latest)))
-    }
-
-    private func request(id: String, uri: String) async -> [String: Any]? {
-        await withCheckedContinuation { continuation in
-            let start = { [weak self] in
-                guard let self, self.registered, self.commandSocket != nil else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                let once = OnceResume<[String: Any]?>(continuation)
-                self.pendingRequests[id] = once
-                let data = LGSSAP.requestData(id: id, uri: uri)
-                if let text = String(data: data, encoding: .utf8) {
-                    self.commandSocket?.send(.string(text)) { _ in }
-                }
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 4_000_000_000)
-                    DispatchQueue.main.async {
-                        self?.pendingRequests.removeValue(forKey: id)?.resume(nil)
-                    }
-                }
-            }
-            if Thread.isMainThread {
-                start()
-            } else {
-                DispatchQueue.main.async(execute: start)
-            }
-        }
-    }
-
     private func perform(_ command: LGCommand) {
         switch command {
         case let .pointer(name):
@@ -561,9 +451,6 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
             return
         }
         guard !registered else {
-            if let id = object["id"] as? String, let waiter = pendingRequests.removeValue(forKey: id) {
-                waiter.resume(object)
-            }
             if type == "error" {
                 let error = LGHandshake.failureText(object)
                 if !error.isEmpty {
