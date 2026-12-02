@@ -489,8 +489,6 @@ final class RemoteSession {
     }
 
     private func connect(_ device: TVDevice, resetAttempts: Bool) {
-        wakeTask?.cancel()
-        wakeTask = nil
         if resetAttempts {
             reconnectAttempt = 0
             reconnectTask?.cancel()
