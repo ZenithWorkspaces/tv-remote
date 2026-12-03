@@ -82,12 +82,14 @@ final class RemoteSession {
 
     var powerDiagnosticHeader: String {
         let device = activeDevice
-        return [
-            "MAC: \(device?.macAddress ?? "none")",
-            "IP: \(device?.host ?? "none")",
-            "Power: \(lastPowerSummary)",
-            "Wake: \(lastWakeSummary)"
-        ].joined(separator: "\n")
+        var lines = ["MAC: \(device?.macAddress ?? "none")"]
+        if let entered = device?.enteredMAC, entered != device?.macAddress {
+            lines.append("Entered MAC: \(entered)")
+        }
+        lines.append("IP: \(device?.host ?? "none")")
+        lines.append("Power: \(lastPowerSummary)")
+        lines.append("Wake: \(lastWakeSummary)")
+        return lines.joined(separator: "\n")
     }
 
     var pairing: PairingRequest?
@@ -368,13 +370,18 @@ final class RemoteSession {
             return
         }
         suppressReconnect = false
-        if let mac = device.macAddress {
-            let delivery = WakeSender.send(mac: mac, host: device.host)
-            lastWakeSummary = delivery.line
-            logDiagnostic("Wake \(delivery.line)")
+        let macs = device.wakeAddresses
+        if !macs.isEmpty {
+            var reports: [String] = []
+            for mac in macs {
+                let delivery = WakeSender.send(mac: mac, host: device.host)
+                reports.append("\(mac) \(delivery.line)")
+            }
+            lastWakeSummary = reports.joined(separator: " | ")
+            logDiagnostic("Wake \(lastWakeSummary)")
         }
         controller?.press(.powerOn)
-        if device.brand == .lg && device.macAddress == nil {
+        if device.brand == .lg && macs.isEmpty {
             linkState = .notFound
             lastPowerSummary = "no MAC"
             statusText = "Turn the LG on once and connect so Wake-on-LAN can remember its MAC address."
@@ -396,9 +403,17 @@ final class RemoteSession {
             return "Enter a MAC like AA:BB:CC:DD:EE:FF."
         }
         updateActive { device in
-            device.macAddress = mac
+            if device.macAddress == nil || device.macAddress == mac {
+                device.macAddress = mac
+                if device.enteredMAC == mac {
+                    device.enteredMAC = nil
+                }
+            } else {
+                device.enteredMAC = mac
+            }
         }
-        logDiagnostic("MAC entered on this phone: \(mac)")
+        let both = activeDevice?.wakeAddresses.joined(separator: " and ") ?? mac
+        logDiagnostic("MAC entered on this phone: \(mac). Waking \(both).")
         statusText = "Saved MAC \(mac)"
         return nil
     }
@@ -581,15 +596,18 @@ final class RemoteSession {
             inputs = found.filter { seen.insert($0.id).inserted }
         case let .learnedMAC(mac):
             guard let normalized = MACAddress.normalize(mac) else { return }
-            var saved = false
+            var previous: String?
             updateActive { device in
-                if device.macAddress == nil {
-                    device.macAddress = normalized
-                    saved = true
-                }
+                previous = device.macAddress
+                device.rememberReportedMAC(normalized)
             }
-            if saved {
-                logDiagnostic("Saved MAC \(normalized) for Wake-on-LAN")
+            let entered = activeDevice?.enteredMAC
+            if previous != normalized {
+                if let entered, entered != normalized {
+                    logDiagnostic("TV reported MAC \(normalized). Saved it for wake. Also waking \(entered).")
+                } else {
+                    logDiagnostic("TV reported MAC \(normalized). Saved it for wake.")
+                }
             }
         case let .learnedName(name):
             guard !name.isEmpty, let id = activeID, friendlyNames[id] == nil else { return }

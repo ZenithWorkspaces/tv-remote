@@ -109,8 +109,26 @@ struct TVDevice: Codable, Identifiable, Equatable, Hashable {
     var host: String
     var brand: TVBrand
     var macAddress: String?
+    /// A MAC typed on this phone. Wake-on-LAN uses it as well when it differs from the TV's own address.
+    var enteredMAC: String?
     var modelName: String?
     var lastSeen: Date?
+
+    var wakeAddresses: [String] {
+        var seen = Set<String>()
+        return [macAddress, enteredMAC].compactMap { $0 }.filter { seen.insert($0).inserted }
+    }
+
+    /// The address from the TV replaces the stored wake MAC. A different address already saved is kept for a second packet.
+    mutating func rememberReportedMAC(_ reported: String) {
+        if let current = macAddress, current != reported, enteredMAC == nil {
+            enteredMAC = current
+        }
+        macAddress = reported
+        if enteredMAC == reported {
+            enteredMAC = nil
+        }
+    }
 
     static func makeID(brand: TVBrand, host: String) -> String {
         "\(brand.rawValue)|\(host)"
@@ -123,9 +141,58 @@ struct TVDevice: Codable, Identifiable, Equatable, Hashable {
             host: host,
             brand: brand,
             macAddress: macAddress,
+            enteredMAC: nil,
             modelName: modelName,
             lastSeen: Date()
         )
+    }
+
+    init(
+        id: String,
+        name: String,
+        host: String,
+        brand: TVBrand,
+        macAddress: String? = nil,
+        enteredMAC: String? = nil,
+        modelName: String? = nil,
+        lastSeen: Date? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.brand = brand
+        self.macAddress = macAddress
+        self.enteredMAC = enteredMAC
+        self.modelName = modelName
+        self.lastSeen = lastSeen
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, host, brand, macAddress, enteredMAC, modelName, lastSeen
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(name, forKey: .name)
+        try container.encode(host, forKey: .host)
+        try container.encode(brand, forKey: .brand)
+        try container.encodeIfPresent(macAddress, forKey: .macAddress)
+        try container.encodeIfPresent(enteredMAC, forKey: .enteredMAC)
+        try container.encodeIfPresent(modelName, forKey: .modelName)
+        try container.encodeIfPresent(lastSeen, forKey: .lastSeen)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        host = try container.decode(String.self, forKey: .host)
+        brand = try container.decode(TVBrand.self, forKey: .brand)
+        macAddress = try container.decodeIfPresent(String.self, forKey: .macAddress)
+        enteredMAC = try container.decodeIfPresent(String.self, forKey: .enteredMAC)
+        modelName = try container.decodeIfPresent(String.self, forKey: .modelName)
+        lastSeen = try container.decodeIfPresent(Date.self, forKey: .lastSeen)
     }
 }
 

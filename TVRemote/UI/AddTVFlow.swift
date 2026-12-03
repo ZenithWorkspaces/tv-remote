@@ -224,17 +224,54 @@ private struct TVSetupView: View {
 struct AdvancedSheet: View {
     var session: RemoteSession
     @Environment(\.dismiss) private var dismiss
+    @State private var macDraft = ""
+    @State private var macMessage = ""
 
     var body: some View {
         NavigationStack {
             List {
-                NavigationLink("Add by IP address") {
-                    ManualAddSheet(session: session, embedded: true)
+                Section {
+                    Text("Filled from the TV when it connects. Wake-on-LAN uses this address.")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .listRowBackground(Color.white.opacity(0.06))
+                    TextField("AA:BB:CC:DD:EE:FF", text: $macDraft)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .font(.system(size: 20, weight: .semibold, design: .monospaced))
+                        .listRowBackground(Color.white.opacity(0.06))
+                    Button("Save MAC") {
+                        macMessage = session.saveEnteredMAC(macDraft) ?? "Saved"
+                    }
+                    .buttonStyle(RemoteFillStyle(tint: .remoteAccent))
+                    .listRowBackground(Color.clear)
+                    if !macMessage.isEmpty {
+                        Text(macMessage)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .listRowBackground(Color.clear)
+                    }
+                    if let entered = session.activeDevice?.enteredMAC,
+                       entered != session.activeDevice?.macAddress {
+                        Text("Also waking \(entered)")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.75))
+                            .listRowBackground(Color.clear)
+                    }
+                } header: {
+                    Text("MAC address")
                 }
-                NavigationLink("Connection log") {
-                    DiagnosticsView(session: session)
+                Section {
+                    NavigationLink("Add by IP address") {
+                        ManualAddSheet(session: session, embedded: true)
+                    }
+                    NavigationLink("Connection log") {
+                        DiagnosticsView(session: session)
+                    }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Color.remoteBackground)
             .navigationTitle("Advanced")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -245,14 +282,25 @@ struct AdvancedSheet: View {
         }
         .preferredColorScheme(.dark)
         .presentationDetents([.medium, .large])
+        .onAppear { prefillMAC(overwrite: true) }
+        .onChange(of: session.activeDevice?.macAddress) { old, new in
+            if macDraft.isEmpty || macDraft == (old ?? "") {
+                macDraft = new ?? ""
+            }
+        }
+    }
+
+    private func prefillMAC(overwrite: Bool) {
+        let reported = session.activeDevice?.macAddress ?? ""
+        if overwrite || macDraft.isEmpty {
+            macDraft = reported
+        }
     }
 }
 
 struct DiagnosticsView: View {
     var session: RemoteSession
     @State private var copied = false
-    @State private var macDraft = ""
-    @State private var macMessage = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -261,23 +309,6 @@ struct DiagnosticsView: View {
                 .foregroundStyle(.white.opacity(0.9))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
-            HStack {
-                TextField("MAC AA:BB:CC:DD:EE:FF", text: $macDraft)
-                    .textInputAutocapitalization(.characters)
-                    .autocorrectionDisabled()
-                Button("Save") {
-                    macMessage = session.saveEnteredMAC(macDraft) ?? "Saved"
-                }
-                .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(Color.remoteAccent)
-            }
-            .padding(12)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            if !macMessage.isEmpty {
-                Text(macMessage)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.75))
-            }
             if session.diagnosticLog.isEmpty {
                 Text("No probes yet. Press power or connect, then come back.")
                     .font(.system(size: 16, weight: .medium))
@@ -304,10 +335,5 @@ struct DiagnosticsView: View {
         .background(Color.remoteBackground)
         .navigationTitle("Connection log")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            if macDraft.isEmpty {
-                macDraft = session.activeDevice?.macAddress ?? ""
-            }
-        }
     }
 }

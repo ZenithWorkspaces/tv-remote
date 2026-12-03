@@ -791,11 +791,10 @@ enum VizioSmartCast {
 enum WakeOnLAN {
     static let ports: [UInt16] = [9, 7]
 
-    /// Global broadcast, the /24 directed broadcast, and the TV itself.
-    /// Directed broadcast and 255.255.255.255 need the multicast entitlement.
-    /// The unicast address does not.
+    /// Subnet broadcast from the phone or the TV, plus the TV's own address.
+    /// 255.255.255.255 is omitted: iOS returns errno 65 for that send.
     static func targets(host: String?, localAddress: String?) -> [String] {
-        var targets = ["255.255.255.255"]
+        var targets: [String] = []
         if let localAddress, let broadcast = LocalIPv4.subnetBroadcast(from: localAddress) {
             targets.append(broadcast)
         }

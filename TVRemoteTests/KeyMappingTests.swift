@@ -114,8 +114,14 @@ final class KeyMappingTests: XCTestCase {
         XCTAssertEqual(WakeOnLAN.ports, [9, 7])
         XCTAssertEqual(
             WakeOnLAN.targets(host: "192.168.1.20", localAddress: "192.168.1.8"),
-            ["255.255.255.255", "192.168.1.255", "192.168.1.20"]
+            ["192.168.1.255", "192.168.1.20"]
         )
+        XCTAssertFalse(WakeOnLAN.targets(host: "192.168.1.20", localAddress: "192.168.1.8").contains("255.255.255.255"))
+        var device = TVDevice.make(name: "LG", host: "192.168.1.170", brand: .lg, macAddress: "82:5B:65:CC:43:F0")
+        device.rememberReportedMAC("80:5B:65:CC:43:F0")
+        XCTAssertEqual(device.macAddress, "80:5B:65:CC:43:F0")
+        XCTAssertEqual(device.enteredMAC, "82:5B:65:CC:43:F0")
+        XCTAssertEqual(device.wakeAddresses, ["80:5B:65:CC:43:F0", "82:5B:65:CC:43:F0"])
         XCTAssertTrue(WakeOnLAN.isBroadcast("255.255.255.255"))
         XCTAssertTrue(WakeOnLAN.isBroadcast("192.168.1.255"))
         XCTAssertFalse(WakeOnLAN.isBroadcast("192.168.1.20"))
