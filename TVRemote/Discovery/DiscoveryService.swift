@@ -131,22 +131,26 @@ final class DiscoveryService {
         return scanGeneration
     }
 
+    private var ignoredSSDPHosts = Set<String>()
+
     private func ingest(_ response: SSDPResponse) {
         guard let host = response.host, !host.isEmpty else { return }
         let hinted = SSDPMessage.brand(searchTarget: response.searchTarget, server: response.server)
-        let target = response.searchTarget.isEmpty ? "-" : response.searchTarget
-        log("SSDP \(host) ST=\(target) \(hinted?.rawValue ?? "checking description")")
         if let brand = hinted {
+            log("SSDP \(host) \(brand.rawValue)")
             deliver(TVDevice.make(name: brand.displayName, host: host, brand: brand))
         }
-        guard let location = response.location, let url = URL(string: location) else { return }
+        guard let location = response.location, let url = URL(string: location) else {
+            if hinted == nil { noteIgnoredSSDP(host) }
+            return
+        }
         Task { [weak self] in
             guard let data = await HTTPProbe.get(url: url, timeout: 2.0, trustHost: nil),
                   let xml = String(data: data, encoding: .utf8) else { return }
             let brand = SSDPMessage.brand(descriptionXML: xml)
                 ?? SSDPMessage.brand(searchTarget: response.searchTarget, server: response.server)
             guard let brand else {
-                self?.log("SSDP \(host) description unrecognized")
+                self?.noteIgnoredSSDP(host)
                 return
             }
             let friendly = XMLValue.text(xml, tag: "friendlyName")
@@ -162,6 +166,12 @@ final class DiscoveryService {
                 macAddress: mac,
                 modelName: model
             ))
+        }
+    }
+
+    private func noteIgnoredSSDP(_ host: String) {
+        if ignoredSSDPHosts.insert(host).inserted {
+            log("SSDP \(host) ignored")
         }
     }
 

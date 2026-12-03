@@ -135,12 +135,16 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
     }
 
     private func open() async {
-        let steps: [(String, Int, LGSSAP.Manifest)] = [
+        var steps: [(String, Int, LGSSAP.Manifest)] = [
             ("wss", LGSSAP.securePort, .signed),
             ("wss", LGSSAP.securePort, .unsigned),
             ("ws", LGSSAP.plainPort, .signed),
             ("ws", LGSSAP.plainPort, .unsigned)
         ]
+        if LGPairingMemory.rejectsSigned(deviceID) {
+            steps = steps.filter { $0.2 == .unsigned }
+            emit(.diagnostic("LG skipping the signed certificate. This TV already rejected it."))
+        }
         for (scheme, port, manifest) in steps {
             if stopped || registered { return }
             let key = stepKey(scheme: scheme, port: port, manifest: manifest)
@@ -476,6 +480,9 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
             if !error.isEmpty {
                 emit(.diagnostic("LG TV said: \(error)"))
             }
+            if LGHandshake.isCertificateRejection(error), LGPairingMemory.remember(deviceID) {
+                emit(.diagnostic("LG rejected the signed certificate. Later connections will register unsigned."))
+            }
             apply(move)
         }
         if registered {
@@ -608,5 +615,23 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
     ) {
         guard webSocketTask === commandSocket, !stopped else { return }
         commandSocketClosed()
+    }
+}
+
+enum LGPairingMemory {
+    private static let key = "lg.rejectsSignedManifest"
+
+    static func rejectsSigned(_ id: String) -> Bool {
+        Set(UserDefaults.standard.stringArray(forKey: key) ?? []).contains(id)
+    }
+
+    /// Returns true the first time this TV is remembered.
+    static func remember(_ id: String) -> Bool {
+        var ids = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        let inserted = ids.insert(id).inserted
+        if inserted {
+            UserDefaults.standard.set(Array(ids), forKey: key)
+        }
+        return inserted
     }
 }
