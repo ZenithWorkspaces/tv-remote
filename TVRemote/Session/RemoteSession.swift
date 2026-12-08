@@ -89,6 +89,11 @@ final class RemoteSession {
         lines.append("IP: \(device?.host ?? "none")")
         lines.append("Power: \(lastPowerSummary)")
         lines.append("Wake: \(lastWakeSummary)")
+        if let lastWakeAt {
+            lines.append("Last wake: \(DiagnosticClock.stamp(lastWakeAt))")
+        } else {
+            lines.append("Last wake: none")
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -142,10 +147,14 @@ final class RemoteSession {
     private var reconnectTask: Task<Void, Never>?
     private var suppressReconnect = false
     private var launchTask: Task<Void, Never>?
+    private var wakeTask: Task<Void, Never>?
+    private var armScreenWake = false
     private var quietLaunch = false
     private var launchRetries = 0
+    var showPowerInfo = false
     var lastPowerSummary = "none yet"
     var lastWakeSummary = "none yet"
+    var lastWakeAt: Date?
 
     var activeDevice: TVDevice? {
         devices.first { $0.id == activeID }
@@ -361,6 +370,10 @@ final class RemoteSession {
             return
         }
         Haptics.firmTap()
+        if device.brand == .lg {
+            powerLG(device)
+            return
+        }
         if linkState == .connected {
             suppressReconnect = true
             controller?.press(.powerOff)
@@ -378,15 +391,10 @@ final class RemoteSession {
                 reports.append("\(mac) \(delivery.line)")
             }
             lastWakeSummary = reports.joined(separator: " | ")
+            lastWakeAt = Date()
             logDiagnostic("Wake \(lastWakeSummary)")
         }
         controller?.press(.powerOn)
-        if device.brand == .lg && macs.isEmpty {
-            linkState = .notFound
-            lastPowerSummary = "no MAC"
-            statusText = "Turn the LG on once and connect so Wake-on-LAN can remember its MAC address."
-            return
-        }
         lastPowerSummary = "power on sent"
         statusText = "Power on sent to \(displayName(for: device))"
         let generation = connectGeneration
@@ -394,6 +402,86 @@ final class RemoteSession {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard let self, self.connectGeneration == generation else { return }
             self.connect(device, resetAttempts: true)
+        }
+    }
+
+    private func powerLG(_ device: TVDevice) {
+        guard !device.wakeAddresses.isEmpty else {
+            linkState = .notFound
+            lastPowerSummary = "no MAC"
+            statusText = "Turn the LG on once and connect so Wake-on-LAN can remember its MAC address."
+            return
+        }
+        if linkState != .connected {
+            beginWake(device, reconnect: true)
+            return
+        }
+        statusText = "Checking the LG…"
+        controller?.handlePower { [weak self] action in
+            Task { @MainActor in
+                guard let self else { return }
+                switch action {
+                case .turnOff:
+                    self.suppressReconnect = true
+                    self.linkState = .idle
+                    self.lastPowerSummary = "turning off"
+                    self.statusText = "Turning off \(self.displayName(for: device))"
+                case .screenOn:
+                    self.showScreenAndWake(device)
+                case .wake:
+                    self.beginWake(device, reconnect: true)
+                }
+            }
+        }
+    }
+
+    /// Quick Start can keep a socket while the picture is off. Wake anyway, and turn the screen on without dropping that socket.
+    private func showScreenAndWake(_ device: TVDevice) {
+        controller?.showScreen()
+        beginWake(device, reconnect: false)
+    }
+
+    private func beginWake(_ device: TVDevice, reconnect: Bool) {
+        wakeTask?.cancel()
+        let macs = device.wakeAddresses
+        guard !macs.isEmpty else { return }
+        lastWakeAt = Date()
+        lastPowerSummary = "waking"
+        statusText = "Waking TV…"
+        if reconnect {
+            suppressReconnect = false
+            linkState = .reconnecting
+            armScreenWake = true
+        }
+        logDiagnostic("Waking \(macs.joined(separator: ", ")) at \(device.host)")
+        let generation = connectGeneration
+        wakeTask = Task { [weak self] in
+            for burst in 0..<4 {
+                if burst > 0 {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+                guard let self, !Task.isCancelled else { return }
+                var reports: [String] = []
+                for mac in macs {
+                    let delivery = WakeSender.send(mac: mac, host: device.host, repeats: 1)
+                    reports.append("\(mac) \(delivery.line)")
+                }
+                self.lastWakeSummary = reports.joined(separator: " | ")
+                self.logDiagnostic("Wake burst \(burst + 1): \(self.lastWakeSummary)")
+                if !reconnect { continue }
+                let secure = await TCPProbe.isOpen(host: device.host, port: UInt16(LGSSAP.securePort), timeout: 0.6)
+                let plain = secure ? false : await TCPProbe.isOpen(host: device.host, port: UInt16(LGSSAP.plainPort), timeout: 0.6)
+                self.logDiagnostic("Wake poll \(burst + 1): \(secure || plain ? "socket open" : "still closed")")
+                if secure || plain {
+                    guard self.connectGeneration == generation, self.linkState != .connected else { return }
+                    self.armScreenWake = true
+                    self.connect(device, resetAttempts: true)
+                    return
+                }
+            }
+            guard let self, reconnect, self.connectGeneration == generation, self.linkState != .connected else { return }
+            self.linkState = .notFound
+            self.statusText = "The LG didn't wake up. Turn on Mobile TV On / Turn on via Wi-Fi, then try again."
         }
     }
 
@@ -504,6 +592,8 @@ final class RemoteSession {
     }
 
     private func connect(_ device: TVDevice, resetAttempts: Bool) {
+        wakeTask?.cancel()
+        wakeTask = nil
         if resetAttempts {
             reconnectAttempt = 0
             reconnectTask?.cancel()
@@ -558,6 +648,11 @@ final class RemoteSession {
                 }
             }
             considerRenamePrompt()
+            if armScreenWake, activeDevice?.brand == .lg {
+                armScreenWake = false
+                statusText = "Waking TV…"
+                controller?.showScreen()
+            }
         case let .notFound(message):
             if quietLaunch, !connectFromAdd, let device = activeDevice {
                 continueQuietLaunch(device, message: message)
@@ -888,6 +983,10 @@ enum DiagnosticClock {
     }()
 
     static func stamp() -> String {
-        formatter.string(from: Date())
+        stamp(Date())
+    }
+
+    static func stamp(_ date: Date) -> String {
+        formatter.string(from: date)
     }
 }

@@ -51,6 +51,7 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
     private var attemptScheme = "wss"
     private var attemptPort = LGSSAP.securePort
     private var tried: Set<String> = []
+    private var pendingRequests: [String: OnceResume<[String: Any]?>] = [:]
 
     func connect(device: TVDevice, secrets: SecretProviding) {
         host = device.host
@@ -86,8 +87,45 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
     func disconnect() {
         stopped = true
         timeoutTask?.cancel()
+        let waiters = pendingRequests
+        pendingRequests = [:]
+        for waiter in waiters.values {
+            waiter.resume(nil)
+        }
         finish(.failed)
         teardownSocket()
+    }
+
+    func handlePower(_ completion: @escaping (PowerPressAction) -> Void) {
+        guard registered, commandSocket != nil else {
+            completion(.wake)
+            return
+        }
+        Task { [weak self] in
+            guard let self else {
+                completion(.wake)
+                return
+            }
+            let response = await self.request(id: "lg-power-state", uri: LGSSAP.powerStateURI, timeout: 1_200_000_000)
+            let payload = (response?["payload"] as? [String: Any]) ?? [:]
+            let reading = LGPowerReading.parse(payload: payload)
+            let reachable = response != nil && !LGSSAP.requestFailed(response)
+            let action = PowerPress.decide(socketReachable: reachable, screenIsOn: reachable && reading.screenIsOn)
+            self.emit(.diagnostic("LG power \(reachable ? reading.summary : "no answer") -> \(action)"))
+            if action == .turnOff {
+                self.sendRequest(uri: LGSSAP.turnOffURI, payload: LGPayload())
+            } else if action == .screenOn {
+                self.showScreen()
+            }
+            completion(action)
+        }
+    }
+
+    func showScreen() {
+        guard registered else { return }
+        sendRequest(uri: LGSSAP.turnOnScreenURI, payload: LGPayload())
+        sendRequest(uri: LGSSAP.systemTurnOnURI, payload: LGPayload())
+        emit(.diagnostic("LG sent turnOnScreen and system/turnOn"))
     }
 
     func press(_ key: RemoteKey) {
@@ -350,6 +388,34 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
         }
     }
 
+    private func request(id: String, uri: String, timeout: UInt64) async -> [String: Any]? {
+        await withCheckedContinuation { continuation in
+            let start = { [weak self] in
+                guard let self, self.registered, self.commandSocket != nil else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let once = OnceResume<[String: Any]?>(continuation)
+                self.pendingRequests[id] = once
+                let data = LGSSAP.requestData(id: id, uri: uri)
+                if let text = String(data: data, encoding: .utf8) {
+                    self.commandSocket?.send(.string(text)) { _ in }
+                }
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: timeout)
+                    DispatchQueue.main.async {
+                        self?.pendingRequests.removeValue(forKey: id)?.resume(nil)
+                    }
+                }
+            }
+            if Thread.isMainThread {
+                start()
+            } else {
+                DispatchQueue.main.async(execute: start)
+            }
+        }
+    }
+
     private func perform(_ command: LGCommand) {
         switch command {
         case let .pointer(name):
@@ -455,6 +521,9 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
             return
         }
         guard !registered else {
+            if let id = object["id"] as? String, let waiter = pendingRequests.removeValue(forKey: id) {
+                waiter.resume(object)
+            }
             if type == "error" {
                 let error = LGHandshake.failureText(object)
                 if !error.isEmpty {
