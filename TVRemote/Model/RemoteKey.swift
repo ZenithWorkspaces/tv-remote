@@ -116,16 +116,27 @@ struct TVDevice: Codable, Identifiable, Equatable, Hashable {
 
     var wakeAddresses: [String] {
         var seen = Set<String>()
-        return [macAddress, enteredMAC].compactMap { $0 }.filter { seen.insert($0).inserted }
+        let all = [macAddress, enteredMAC].compactMap { $0 }.filter { seen.insert($0).inserted }
+        let universal = all.filter { !MACAddress.isLocallyAdministered($0) }
+        return universal.isEmpty ? all : universal
     }
 
-    /// The address from the TV replaces the stored wake MAC. A different address already saved is kept for a second packet.
+    /// Keeps a universally administered MAC. A locally administered value, such as `82:`, cannot replace it.
     mutating func rememberReportedMAC(_ reported: String) {
-        if let current = macAddress, current != reported, enteredMAC == nil {
+        if let current = macAddress,
+           !MACAddress.isLocallyAdministered(current),
+           MACAddress.isLocallyAdministered(reported) {
+            return
+        }
+        if let current = macAddress,
+           current != reported,
+           enteredMAC == nil,
+           !MACAddress.isLocallyAdministered(current),
+           !MACAddress.isLocallyAdministered(reported) {
             enteredMAC = current
         }
         macAddress = reported
-        if enteredMAC == reported {
+        if enteredMAC == reported || (enteredMAC.map(MACAddress.isLocallyAdministered) == true && !MACAddress.isLocallyAdministered(reported)) {
             enteredMAC = nil
         }
     }

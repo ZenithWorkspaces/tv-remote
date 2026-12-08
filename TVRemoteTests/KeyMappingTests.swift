@@ -120,8 +120,21 @@ final class KeyMappingTests: XCTestCase {
         var device = TVDevice.make(name: "LG", host: "192.168.1.170", brand: .lg, macAddress: "82:5B:65:CC:43:F0")
         device.rememberReportedMAC("80:5B:65:CC:43:F0")
         XCTAssertEqual(device.macAddress, "80:5B:65:CC:43:F0")
-        XCTAssertEqual(device.enteredMAC, "82:5B:65:CC:43:F0")
-        XCTAssertEqual(device.wakeAddresses, ["80:5B:65:CC:43:F0", "82:5B:65:CC:43:F0"])
+        XCTAssertNil(device.enteredMAC)
+        XCTAssertEqual(device.wakeAddresses, ["80:5B:65:CC:43:F0"])
+        device.rememberReportedMAC("82:5B:65:CC:43:F0")
+        XCTAssertEqual(device.macAddress, "80:5B:65:CC:43:F0")
+        XCTAssertTrue(MACAddress.isLocallyAdministered("82:5B:65:CC:43:F0"))
+        XCTAssertFalse(MACAddress.isLocallyAdministered("80:5B:65:CC:43:F0"))
+        let info: [String: Any] = [
+            "wifiDirect": ["macAddress": "82:5B:65:CC:43:F0"] as [String: Any],
+            "wifi": ["macAddress": "80:5B:65:CC:43:F0"] as [String: Any]
+        ]
+        XCTAssertEqual(MACAddress.preferred(in: info), "80:5B:65:CC:43:F0")
+        XCTAssertEqual(PowerPress.decide(socketReachable: false, screenIsOn: false), .wake)
+        XCTAssertEqual(PowerPress.decide(socketReachable: false, screenIsOn: true), .wake)
+        XCTAssertEqual(PowerPress.decide(socketReachable: true, screenIsOn: false), .screenOn)
+        XCTAssertEqual(PowerPress.decide(socketReachable: true, screenIsOn: true), .turnOff)
         XCTAssertTrue(WakeOnLAN.isBroadcast("255.255.255.255"))
         XCTAssertTrue(WakeOnLAN.isBroadcast("192.168.1.255"))
         XCTAssertFalse(WakeOnLAN.isBroadcast("192.168.1.20"))

@@ -32,6 +32,8 @@ protocol TVControlling: AnyObject {
     func refreshInputs()
     func select(input: TVInput)
     func submitPairing(_ value: String)
+    func handlePower(_ completion: @escaping (PowerPressAction) -> Void)
+    func showScreen()
 }
 
 extension TVControlling {
@@ -39,6 +41,10 @@ extension TVControlling {
     func deleteBackward() {}
     func refreshInputs() {}
     func submitPairing(_ value: String) {}
+    func handlePower(_ completion: @escaping (PowerPressAction) -> Void) {
+        completion(.wake)
+    }
+    func showScreen() {}
 }
 
 enum ControllerFactory {

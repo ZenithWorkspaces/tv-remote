@@ -54,13 +54,30 @@ enum MACAddress {
 
     /// Prefers a Wi-Fi MAC when the payload lists more than one. Wake-on-LAN
     /// has to use the interface the TV is actually sleeping on.
+    /// The U/L bit. `82:` is a locally administered address; the TV's real Wi-Fi MAC is `80:`.
+    static func isLocallyAdministered(_ mac: String) -> Bool {
+        guard let normalized = normalize(mac) else { return false }
+        let pair = normalized.prefix(2)
+        guard let first = UInt8(pair, radix: 16) else { return false }
+        return first & 0x02 != 0
+    }
+
     static func preferred(in object: Any) -> String? {
         var found: [(path: String, mac: String)] = []
         gather(object, path: "", into: &found)
-        if let wifi = found.first(where: { $0.path.contains("wifi") || $0.path.contains("wlan") }) {
+        let universal = found.filter { !isLocallyAdministered($0.mac) }
+        let pool = universal.isEmpty ? found : universal
+        if let wifi = pool.first(where: { isWifiInterface($0.path) }) {
             return wifi.mac
         }
-        return found.first?.mac
+        return pool.first?.mac
+    }
+
+    private static func isWifiInterface(_ path: String) -> Bool {
+        if path.contains("wifidirect") || path.contains("wifi direct") || path.contains("p2p") {
+            return false
+        }
+        return path.contains("wifi") || path.contains("wlan")
     }
 
     private static func gather(_ object: Any, path: String, into found: inout [(path: String, mac: String)]) {
@@ -224,6 +241,21 @@ struct LGPowerReading: Equatable {
         }
         let state = text("state").isEmpty ? text("powerState") : text("state")
         return LGPowerReading(state: state, processing: text("processing"), reason: text("reason"))
+    }
+}
+
+enum PowerPressAction: Equatable {
+    case turnOff
+    case wake
+    case screenOn
+}
+
+enum PowerPress {
+    /// A dead socket always wakes. A live socket turns the set off only when the picture is actually on.
+    static func decide(socketReachable: Bool, screenIsOn: Bool) -> PowerPressAction {
+        if !socketReachable { return .wake }
+        if screenIsOn { return .turnOff }
+        return .screenOn
     }
 }
 

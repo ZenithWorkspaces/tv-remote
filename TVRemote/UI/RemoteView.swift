@@ -50,6 +50,7 @@ extension Color {
 struct RemoteView: View {
     @Bindable var session: RemoteSession
     @State private var editingShortcuts = false
+    @State private var swallowPowerTap = false
 
     var body: some View {
         ZStack {
@@ -86,6 +87,11 @@ struct RemoteView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Saved pairing keys for this TV are removed from this phone.")
+        }
+        .alert("Power", isPresented: $session.showPowerInfo) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(session.powerDiagnosticHeader)
         }
         .onAppear { Haptics.prepare() }
     }
@@ -138,7 +144,13 @@ struct RemoteView: View {
     }
 
     private func powerButton(_ stage: Stage) -> some View {
-        Button(action: session.power) {
+        Button {
+            if swallowPowerTap {
+                swallowPowerTap = false
+                return
+            }
+            session.power()
+        } label: {
             Image(systemName: "power")
                 .font(.system(size: stage.s(26), weight: .semibold))
                 .foregroundStyle(.white)
@@ -146,6 +158,10 @@ struct RemoteView: View {
                 .background(Color.remotePower, in: RoundedRectangle(cornerRadius: stage.s(18)))
         }
         .accessibilityLabel("Power")
+        .simultaneousGesture(LongPressGesture(minimumDuration: 0.6).onEnded { _ in
+            swallowPowerTap = true
+            session.showPowerInfo = true
+        })
         .position(x: stage.x(16 + 43.25), y: stage.y(66) + stage.s(26))
     }
 
