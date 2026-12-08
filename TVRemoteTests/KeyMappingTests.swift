@@ -167,9 +167,9 @@ final class KeyMappingTests: XCTestCase {
         ]))
         let info: [String: Any] = [
             "wired": ["macAddress": "11:11:11:11:11:11"] as [String: Any],
-            "wifi": ["macAddress": "aa:bb:cc:dd:ee:ff"] as [String: Any]
+            "wifi": ["macAddress": "a0:bb:cc:dd:ee:ff"] as [String: Any]
         ]
-        XCTAssertEqual(MACAddress.preferred(in: info), "AA:BB:CC:DD:EE:FF")
+        XCTAssertEqual(MACAddress.preferred(in: info), "A0:BB:CC:DD:EE:FF")
     }
 
     func testDiscoveryPortsIncludeKnownTVPorts() {
