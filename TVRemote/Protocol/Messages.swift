@@ -265,6 +265,29 @@ enum LGCommand: Equatable {
     case unsupported
 }
 
+/// Arrows and OK travel on the pointer socket, not the command socket.
+/// A closed pointer socket has to be asked for again; queueing the press is not enough.
+enum PointerRoute {
+    static let queueLimit = 8
+
+    struct Delivery: Equatable {
+        var sendNow: Bool
+        var queue: Bool
+        var requestSocket: Bool
+    }
+
+    static func deliver(ready: Bool, requestInFlight: Bool, queued: Int) -> Delivery {
+        if ready {
+            return Delivery(sendNow: true, queue: false, requestSocket: false)
+        }
+        return Delivery(
+            sendNow: false,
+            queue: queued < queueLimit,
+            requestSocket: !requestInFlight
+        )
+    }
+}
+
 enum LGSSAP {
     static let securePort = 3001
     static let plainPort = 3000

@@ -32,6 +32,9 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
     private var pointerSocket: URLSessionWebSocketTask?
     private var registered = false
     private var pointerReady = false
+    private var pointerRequestInFlight = false
+    private var pointerReopens = 0
+    private var pointerReopenWindow = Date.distantPast
     private var stopped = false
     private var apps: [InstalledApp] = []
     private var pendingButtons: [String] = []
@@ -126,6 +129,8 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
         sendRequest(uri: LGSSAP.turnOnScreenURI, payload: LGPayload())
         sendRequest(uri: LGSSAP.systemTurnOnURI, payload: LGPayload())
         emit(.diagnostic("LG sent turnOnScreen and system/turnOn"))
+        // Standby closes the pointer socket while this command socket stays up.
+        requestPointerSocket(force: true)
     }
 
     func press(_ key: RemoteKey) {
@@ -298,6 +303,8 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
         commandSocket = nil
         pointerSocket = nil
         pointerReady = false
+        pointerRequestInFlight = false
+        pendingButtons.removeAll()
         session = nil
         command?.cancel(with: .goingAway, reason: nil)
         pointer?.cancel(with: .goingAway, reason: nil)
@@ -342,7 +349,7 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
             emit(.connected)
             emit(.inputs(LGSSAP.defaultInputs))
             finish(.connected)
-            sendRequest(uri: LGSSAP.pointerSocketURI, payload: LGPayload())
+            requestPointerSocket()
             sendRequest(uri: LGSSAP.connectionInfoURI, payload: LGPayload())
             sendRequest(uri: LGSSAP.systemInfoURI, payload: LGPayload())
             sendRequest(uri: LGSSAP.launchPointsURI, payload: LGPayload())
@@ -429,13 +436,62 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
 
     private func sendPointer(_ name: String) {
         let text = LGSSAP.pointerButton(name)
-        guard pointerReady, let pointerSocket else {
-            if pendingButtons.count < 8 {
+        let route = PointerRoute.deliver(
+            ready: pointerReady && pointerSocket != nil,
+            requestInFlight: pointerRequestInFlight,
+            queued: pendingButtons.count
+        )
+        guard route.sendNow, let pointerSocket else {
+            if route.queue {
                 pendingButtons.append(name)
+            }
+            if route.requestSocket {
+                requestPointerSocket()
             }
             return
         }
-        pointerSocket.send(.string(text)) { _ in }
+        pointerSocket.send(.string(text)) { [weak self] error in
+            guard let self, error != nil else { return }
+            if self.pendingButtons.count < PointerRoute.queueLimit {
+                self.pendingButtons.append(name)
+            }
+            self.dropPointer(reopen: true)
+        }
+    }
+
+    /// One request at a time, and only a few per few seconds, unless the screen just came back.
+    private func requestPointerSocket(force: Bool = false) {
+        guard registered, commandSocket != nil else { return }
+        if pointerRequestInFlight && !force { return }
+        let now = Date()
+        if now.timeIntervalSince(pointerReopenWindow) > 10 {
+            pointerReopens = 0
+            pointerReopenWindow = now
+        }
+        if pointerReopens >= 3 && !force { return }
+        pointerReopens += 1
+        pointerRequestInFlight = true
+        nextID += 1
+        let data = LGSSAP.requestData(id: "pointer-\(nextID)", uri: LGSSAP.pointerSocketURI)
+        guard let text = String(data: data, encoding: .utf8) else {
+            pointerRequestInFlight = false
+            return
+        }
+        commandSocket?.send(.string(text)) { [weak self] error in
+            guard let self, error != nil else { return }
+            self.pointerRequestInFlight = false
+        }
+        emit(.diagnostic("LG asking for the pointer socket"))
+    }
+
+    private func dropPointer(reopen: Bool) {
+        pointerReady = false
+        let socket = pointerSocket
+        pointerSocket = nil
+        socket?.cancel(with: .goingAway, reason: nil)
+        if reopen {
+            requestPointerSocket()
+        }
     }
 
     private func sendRequest(uri: String, payload: LGPayload) {
@@ -464,7 +520,7 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
                 self.receive(task)
             case .failure:
                 if task === self.pointerSocket {
-                    self.pointerReady = false
+                    self.dropPointer(reopen: true)
                     return
                 }
                 guard task === self.commandSocket else { return }
@@ -521,8 +577,13 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
             return
         }
         guard !registered else {
-            if let id = object["id"] as? String, let waiter = pendingRequests.removeValue(forKey: id) {
-                waiter.resume(object)
+            if let id = object["id"] as? String {
+                if id.hasPrefix("pointer-") {
+                    pointerRequestInFlight = false
+                }
+                if let waiter = pendingRequests.removeValue(forKey: id) {
+                    waiter.resume(object)
+                }
             }
             if type == "error" {
                 let error = LGHandshake.failureText(object)
@@ -599,9 +660,13 @@ final class LGController: NSObject, TVControlling, URLSessionDelegate, URLSessio
     }
 
     private func openPointer(_ socketPath: String) {
+        pointerRequestInFlight = false
         guard let url = URL(string: socketPath), let session else { return }
+        let previous = pointerSocket
+        pointerReady = false
         let socket = session.webSocketTask(with: url)
         pointerSocket = socket
+        previous?.cancel(with: .goingAway, reason: nil)
         socket.resume()
         receive(socket)
     }
