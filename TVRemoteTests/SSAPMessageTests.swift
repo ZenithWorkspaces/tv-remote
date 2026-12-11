@@ -8,6 +8,26 @@ final class SSAPMessageTests: XCTestCase {
         XCTAssertEqual(LGSSAP.pointerButton("FASTFORWARD"), "type:button\nname:FASTFORWARD\n\n")
     }
 
+    func testClosedPointerSocketIsRequestedAgain() {
+        let closed = PointerRoute.deliver(ready: false, requestInFlight: false, queued: 0)
+        XCTAssertFalse(closed.sendNow)
+        XCTAssertTrue(closed.queue)
+        XCTAssertTrue(closed.requestSocket)
+
+        let waiting = PointerRoute.deliver(ready: false, requestInFlight: true, queued: 1)
+        XCTAssertTrue(waiting.queue)
+        XCTAssertFalse(waiting.requestSocket)
+
+        let full = PointerRoute.deliver(ready: false, requestInFlight: false, queued: PointerRoute.queueLimit)
+        XCTAssertFalse(full.queue)
+        XCTAssertTrue(full.requestSocket)
+
+        let live = PointerRoute.deliver(ready: true, requestInFlight: true, queued: 3)
+        XCTAssertTrue(live.sendNow)
+        XCTAssertFalse(live.queue)
+        XCTAssertFalse(live.requestSocket)
+    }
+
     func testVolumeRequestJSON() throws {
         let data = LGSSAP.requestData(id: "7", uri: "ssap://audio/volumeUp")
         let object = try XCTUnwrap(JSONBox.object(data))
