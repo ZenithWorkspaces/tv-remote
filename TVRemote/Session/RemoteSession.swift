@@ -149,6 +149,10 @@ final class RemoteSession {
     private var launchTask: Task<Void, Never>?
     private var wakeTask: Task<Void, Never>?
     private var armScreenWake = false
+    private var wakeInProgress = false
+    private var wakeConnectOnce: OnceResume<Bool>?
+    private var wakeConnectToken = 0
+    private var wakePoll = 0
     private var quietLaunch = false
     private var launchRetries = 0
     var showPowerInfo = false
@@ -443,46 +447,111 @@ final class RemoteSession {
 
     private func beginWake(_ device: TVDevice, reconnect: Bool) {
         wakeTask?.cancel()
+        finishWakeConnect(false)
+        launchTask?.cancel()
+        quietLaunch = false
         let macs = device.wakeAddresses
         guard !macs.isEmpty else { return }
         lastWakeAt = Date()
         lastPowerSummary = "waking"
-        statusText = "Waking TV…"
+        statusText = LGWakeCopy.waking
         if reconnect {
             suppressReconnect = false
             linkState = .reconnecting
             armScreenWake = true
+            wakeInProgress = true
+            connectGeneration += 1
+            controller?.disconnect()
+            controller = nil
         }
         logDiagnostic("Waking \(macs.joined(separator: ", ")) at \(device.host)")
-        let generation = connectGeneration
+        wakePoll = 0
+        let timing = LGWakeTiming.live
         wakeTask = Task { [weak self] in
-            for burst in 0..<4 {
-                if burst > 0 {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                }
-                guard let self, !Task.isCancelled else { return }
-                var reports: [String] = []
-                for mac in macs {
-                    let delivery = WakeSender.send(mac: mac, host: device.host, repeats: 1)
-                    reports.append("\(mac) \(delivery.line)")
-                }
-                self.lastWakeSummary = reports.joined(separator: " | ")
-                self.logDiagnostic("Wake burst \(burst + 1): \(self.lastWakeSummary)")
-                if !reconnect { continue }
-                let secure = await TCPProbe.isOpen(host: device.host, port: UInt16(LGSSAP.securePort), timeout: 0.6)
-                let plain = secure ? false : await TCPProbe.isOpen(host: device.host, port: UInt16(LGSSAP.plainPort), timeout: 0.6)
-                self.logDiagnostic("Wake poll \(burst + 1): \(secure || plain ? "socket open" : "still closed")")
-                if secure || plain {
-                    guard self.connectGeneration == generation, self.linkState != .connected else { return }
+            guard let self else { return }
+            let runner = LGWakeRunner(
+                timing: timing,
+                now: { Date() },
+                sleep: { nanoseconds in
+                    try? await Task.sleep(nanoseconds: nanoseconds)
+                },
+                isCancelled: { Task.isCancelled },
+                isConnected: { self.linkState == .connected || self.linkState == .pairing },
+                sendBurst: { burst in
+                    var reports: [String] = []
+                    for mac in macs {
+                        let delivery = WakeSender.send(mac: mac, host: device.host, repeats: 1)
+                        reports.append("\(mac) \(delivery.line)")
+                    }
+                    self.lastWakeSummary = reports.joined(separator: " | ")
+                    self.logDiagnostic("Wake burst \(burst + 1): \(self.lastWakeSummary)")
+                },
+                portOpen: {
+                    self.wakePoll += 1
+                    let secure = await TCPProbe.isOpen(
+                        host: device.host,
+                        port: UInt16(LGSSAP.securePort),
+                        timeout: timing.probeTimeout
+                    )
+                    let plain = secure ? false : await TCPProbe.isOpen(
+                        host: device.host,
+                        port: UInt16(LGSSAP.plainPort),
+                        timeout: timing.probeTimeout
+                    )
+                    self.logDiagnostic("Wake poll \(self.wakePoll): \(secure || plain ? "socket open" : "still closed")")
+                    return secure || plain
+                },
+                connectAndWait: {
                     self.armScreenWake = true
-                    self.connect(device, resetAttempts: true)
-                    return
+                    self.connect(device, resetAttempts: true, keepWake: true)
+                    return await self.waitForWakeConnect(timeout: timing.connectWaitNanoseconds)
                 }
-            }
-            guard let self, reconnect, self.connectGeneration == generation, self.linkState != .connected else { return }
-            self.linkState = .notFound
-            self.statusText = "The LG didn't wake up. Turn on Mobile TV On / Turn on via Wi-Fi, then try again."
+            )
+            let result = await runner.run(reconnect: reconnect)
+            guard !Task.isCancelled else { return }
+            self.finishWake(result, device: device)
         }
+    }
+
+    private func finishWake(_ result: LGWakeResult, device: TVDevice) {
+        finishWakeConnect(linkState == .connected || linkState == .pairing)
+        wakeInProgress = false
+        switch result {
+        case .connected:
+            lastPowerSummary = "awake"
+        case .burstsOnly, .cancelled:
+            break
+        case .gaveUp:
+            connectGeneration += 1
+            controller?.disconnect()
+            controller = nil
+            linkState = .notFound
+            lastPowerSummary = "wake failed"
+            statusText = LGWakeCopy.failed
+            logDiagnostic("LG wake window ended before \(displayName(for: device)) answered.")
+        }
+    }
+
+    private func waitForWakeConnect(timeout: UInt64) async -> Bool {
+        if linkState == .connected || linkState == .pairing { return true }
+        wakeConnectToken += 1
+        let token = wakeConnectToken
+        return await withCheckedContinuation { continuation in
+            let once = OnceResume(continuation)
+            wakeConnectOnce = once
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: timeout)
+                guard let self, self.wakeConnectToken == token else { return }
+                self.finishWakeConnect(false)
+            }
+        }
+    }
+
+    private func finishWakeConnect(_ success: Bool) {
+        guard let once = wakeConnectOnce else { return }
+        wakeConnectOnce = nil
+        wakeConnectToken += 1
+        once.resume(success)
     }
 
     func saveEnteredMAC(_ raw: String) -> String? {
@@ -508,6 +577,10 @@ final class RemoteSession {
 
     func forgetActive() {
         guard let device = activeDevice else { return }
+        wakeTask?.cancel()
+        wakeTask = nil
+        wakeInProgress = false
+        finishWakeConnect(false)
         reconnectTask?.cancel()
         connectGeneration += 1
         controller?.disconnect()
@@ -591,9 +664,13 @@ final class RemoteSession {
         devices.first { $0.id == device.id } ?? device
     }
 
-    private func connect(_ device: TVDevice, resetAttempts: Bool) {
-        wakeTask?.cancel()
-        wakeTask = nil
+    private func connect(_ device: TVDevice, resetAttempts: Bool, keepWake: Bool = false) {
+        if !keepWake {
+            wakeTask?.cancel()
+            wakeTask = nil
+            wakeInProgress = false
+            finishWakeConnect(false)
+        }
         if resetAttempts {
             reconnectAttempt = 0
             reconnectTask?.cancel()
@@ -616,7 +693,7 @@ final class RemoteSession {
         }
 
         linkState = .connecting
-        statusText = "Connecting to \(displayName(for: device))…"
+        statusText = keepWake ? LGWakeCopy.waking : "Connecting to \(displayName(for: device))…"
         let created = ControllerFactory.make(brand: device.brand)
         controller = created
         created.onEvent = { [weak self] event in
@@ -639,6 +716,7 @@ final class RemoteSession {
             statusText = "Connected"
             quietLaunch = false
             launchRetries = 0
+            finishWakeConnect(true)
             if connectFromAdd {
                 connectFromAdd = false
                 addSetupError = nil
@@ -654,6 +732,13 @@ final class RemoteSession {
                 controller?.showScreen()
             }
         case let .notFound(message):
+            if LGWakeBanner.shouldSuppressConnectFailure(wakeInProgress: wakeInProgress) {
+                finishWakeConnect(false)
+                linkState = .reconnecting
+                statusText = LGWakeCopy.waking
+                logDiagnostic("LG handshake missed while waking. \(message)")
+                return
+            }
             if quietLaunch, !connectFromAdd, let device = activeDevice {
                 continueQuietLaunch(device, message: message)
                 return
@@ -667,6 +752,13 @@ final class RemoteSession {
                 statusText = message
                 return
             }
+            if LGWakeBanner.shouldSuppressConnectFailure(wakeInProgress: wakeInProgress) {
+                finishWakeConnect(false)
+                linkState = .reconnecting
+                statusText = LGWakeCopy.waking
+                logDiagnostic("LG socket dropped while waking. \(message)")
+                return
+            }
             if suppressReconnect {
                 linkState = .idle
                 statusText = "Turned off"
@@ -674,6 +766,7 @@ final class RemoteSession {
             }
             scheduleReconnect(fallback: message)
         case let .pairingRequired(kind):
+            finishWakeConnect(true)
             linkState = .pairing
             pairingError = nil
             statusText = pairingStatus(kind)

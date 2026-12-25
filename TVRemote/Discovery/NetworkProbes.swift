@@ -226,11 +226,13 @@ enum TCPProbe {
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    connection.cancel()
+                    // Resume success first. `.cancelled` resumes false, so cancelling
+                    // before the success resume can hide an open LG port.
                     once.resume(true)
-                case .failed(_):
                     connection.cancel()
+                case .failed(_):
                     once.resume(false)
+                    connection.cancel()
                 case .cancelled:
                     once.resume(false)
                 default:
@@ -239,8 +241,8 @@ enum TCPProbe {
             }
             connection.start(queue: .global(qos: .utility))
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
-                connection.cancel()
                 once.resume(false)
+                connection.cancel()
             }
         }
     }
