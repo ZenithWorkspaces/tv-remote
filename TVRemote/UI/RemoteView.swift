@@ -104,7 +104,7 @@ struct RemoteView: View {
     }
 
     private var showsError: Bool {
-        session.linkState == .notFound || session.linkState == .lost
+        LGWakeBanner.showsError(linkState: session.linkState)
     }
 
     private var controls: some View {
